@@ -1,0 +1,165 @@
+name: Windows x64 build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake --preset vs2022-x64
+      - name: Build Release x64
+        run: cmake --build --preset release
+      - name: CLI and metadata smoke test (no NVIDIA hardware required)
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path 'build/Release/TinyVSR.exe').Path
+          $out = Join-Path $env:RUNNER_TEMP 'tinyvsr-cli.json'
+          $err = Join-Path $env:RUNNER_TEMP 'tinyvsr-cli.err'
+          function Test-Cli([string[]] $arguments, [int[]] $allowed) {
+            $p = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+            if ($p.ExitCode -notin $allowed) { throw "Unexpected exit code $($p.ExitCode): $arguments" }
+            if ((Get-Item $err).Length) { throw "Unexpected stderr: $arguments" }
+            $obj = Get-Content $out -Raw | ConvertFrom-Json -ErrorAction Stop
+            if ($null -eq $obj) { throw "Missing JSON output: $arguments" }
+            if (($p.ExitCode -ne 0) -ne ($null -ne $obj.PSObject.Properties['error'])) { throw "Wrong error contract: $arguments" }
+            return $obj
+          }
+          $version = Test-Cli @('--version','--json') @(0)
+          $upperVersion = Test-Cli @('--VERSION','--JSON') @(0)
+          if ($upperVersion.version -ne $version.version) { throw 'Case-insensitive CLI version mismatch' }
+          $metadata = (Get-Item $exe).VersionInfo
+          if ($version.version -ne $metadata.ProductVersion) { throw 'Version mismatch' }
+          if (-not $metadata.FileDescription -or -not $metadata.LegalCopyright) { throw 'Missing VERSIONINFO' }
+          Test-Cli @('--help','--json') @(0) | Out-Host
+          Test-Cli @('--unknown','--json') @(1) | Out-Host
+          Test-Cli @('--QUALITY','invalid','--JSON') @(1) | Out-Host
+          Test-Cli @('--INDICATOR','invalid','--JSON') @(1) | Out-Host
+          Test-Cli @('--doctor','--json') @(0,5) | Out-Host
+          Test-Cli @('--status','--json') @(0,5) | Out-Host
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$($version.version)") { throw 'Tag does not match application version' }
+      - name: Ensure Inno Setup compiler
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (-not (Test-Path $iscc)) { throw 'Inno Setup compiler not found' }
+      - name: Build installer
+        shell: pwsh
+        run: ./installer/build.ps1
+      - name: Installer smoke test (silent install, upgrade, uninstall)
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path 'dist/TinyVSR-Setup-x64.exe').Path
+          $dir = Join-Path $env:RUNNER_TEMP 'TinyVSR-InstallTest'
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $exe = Join-Path $dir 'TinyVSR.exe'
+          $expected = '"' + $exe + '"'
+          $environmentKey = 'HKCU:\Environment'
+          $originalPath = (Get-ItemProperty $environmentKey).Path
+          function Read-UserPath { (Get-ItemProperty $environmentKey).Path }
+          function Count-InstalledPath { @((Read-UserPath) -split ';' | Where-Object { $_ -eq $dir }).Count }
+          $startShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'TinyVSR/TinyVSR.lnk'
+          $desktopShortcut = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'TinyVSR.lnk'
+          function Invoke-Checked([string]$file, [string[]]$arguments) {
+            $p = Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "Installer process failed: $($p.ExitCode)" }
+          }
+          $common = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$dir`"")
+          Invoke-Checked $setup ($common + '/TASKS=autostart')
+          if (-not (Test-Path $exe)) { throw 'Installed executable missing' }
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash build/Release/TinyVSR.exe).Hash) { throw 'Installed binary mismatch' }
+          if ((Get-ItemPropertyValue $runKey -Name TinyVSR) -ne $expected) { throw 'Autostart missing' }
+          if ((Test-Path $startShortcut) -or (Test-Path $desktopShortcut)) { throw 'Unselected shortcut was created' }
+          if ((Read-UserPath) -cne $originalPath) { throw 'Unselected PATH task changed PATH' }
+          Invoke-Checked $setup ($common + '/TASKS=startmenuicon,desktopicon,addtopath')
+          if ((Count-InstalledPath) -ne 1) { throw 'PATH entry missing or duplicated' }
+          Invoke-Checked $setup ($common + '/TASKS=addtopath')
+          if ((Count-InstalledPath) -ne 1) { throw 'Duplicate PATH after upgrade' }
+          if (-not (Test-Path $startShortcut) -or -not (Test-Path $desktopShortcut)) { throw 'Selected shortcut missing' }
+          $shell = New-Object -ComObject WScript.Shell
+          foreach ($shortcut in @($startShortcut, $desktopShortcut)) {
+            if ($shell.CreateShortcut($shortcut).TargetPath -ne $exe) { throw "Incorrect shortcut target: $shortcut" }
+          }
+          if ((Get-ItemPropertyValue $runKey -Name TinyVSR) -ne $expected) { throw 'Upgrade changed autostart' }
+          $uninstall = Join-Path $dir 'unins000.exe'
+          Invoke-Checked $uninstall @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART')
+          if ((Read-UserPath) -cne $originalPath) { throw 'Uninstall did not restore PATH' }
+          if (Test-Path $exe) { throw 'Uninstall left executable behind' }
+          if ((Test-Path $startShortcut) -or (Test-Path $desktopShortcut)) { throw 'Uninstall left shortcuts behind' }
+          # A missing value is the expected result; inspect the registry key
+          # rather than invoking Get-ItemPropertyValue on an absent property.
+          if (Test-Path $runKey) {
+            $key = Get-Item -LiteralPath $runKey
+            try {
+              if ($key.GetValueNames() -contains 'TinyVSR') { throw 'Uninstall left autostart behind' }
+            } finally {
+              $key.Dispose()
+            }
+          }
+          # A pre-existing PATH entry belongs to the user, not Setup.
+          $existingPath = if ($originalPath) { "$originalPath;$dir" } else { $dir }
+          try {
+            Set-ItemProperty $environmentKey -Name Path -Value $existingPath
+            Invoke-Checked $setup ($common + '/TASKS=addtopath')
+            if ((Count-InstalledPath) -ne 1) { throw 'Pre-existing PATH duplicated' }
+            Invoke-Checked $uninstall @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART')
+            if ((Read-UserPath) -cne $existingPath) { throw 'Uninstall removed user-owned PATH' }
+          } finally {
+            if ($null -eq $originalPath) {
+              Remove-ItemProperty $environmentKey -Name Path
+            } else {
+              Set-ItemProperty $environmentKey -Name Path -Value $originalPath
+            }
+          }
+      - name: Package and SHA-256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item build/Release/TinyVSR.exe dist/TinyVSR-Portable-x64.exe
+          Copy-Item LICENSE dist/
+          Get-ChildItem dist/*.exe | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TinyVSR-windows-x64
+          path: dist/
+          if-no-files-found: error
+
+  draft-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: TinyVSR-windows-x64
+          path: dist
+      - name: Create draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notesFile = ".github/release-notes/$($env:GITHUB_REF_NAME).md"
+          $notesArgs = if (Test-Path -LiteralPath $notesFile) { @('--notes-file', $notesFile) } else { @('--generate-notes') }
+          gh release create "$env:GITHUB_REF_NAME" dist/TinyVSR-Portable-x64.exe dist/TinyVSR-Setup-x64.exe dist/SHA256SUMS.txt dist/LICENSE --repo "$env:GITHUB_REPOSITORY" --verify-tag --draft --title "TinyVSR $env:GITHUB_REF_NAME" @notesArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

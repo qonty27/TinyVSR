@@ -1,0 +1,77 @@
+name: Bug report
+description: Report a problem with TinyVSR.
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the steps to reproduce, expected result and actual result. Screenshots are welcome.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - Tray menu or VSR control
+        - Hotkey
+        - Command line
+        - Installer or uninstaller
+        - Language or appearance
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: edition
+    attributes:
+      label: Edition
+      options:
+        - Portable
+        - Installed (Setup)
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: TinyVSR version
+      description: See About TinyVSR or use --version.
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of TinyVSR --doctor --json
+      description: |
+        This is a read-only diagnostic. In PowerShell:
+        Installed (default location): `& "$env:LOCALAPPDATA\Programs\TinyVSR\TinyVSR.exe" --doctor --json | Out-String`
+        Portable (from its folder): `.\TinyVSR-Portable-x64.exe --doctor --json | Out-String`
+        Paste the full output, including errors. If TinyVSR cannot launch, explain why. Remove any personal information.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and build
+      description: Run winver.
+      placeholder: "Windows 11 24H2"
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU model
+      placeholder: "GeForce RTX 4070"
+  - type: input
+    id: nvidia-app
+    attributes:
+      label: NVIDIA App version
+      placeholder: "11.x.x.x"
+  - type: input
+    id: driver
+    attributes:
+      label: NVIDIA driver version
+      placeholder: "xxx.xx"
